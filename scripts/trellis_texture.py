@@ -42,8 +42,8 @@ def texture_mesh_trellis(
     Returns:
         Path to output GLB
     """
+    import gc
     import trimesh
-    from PIL import Image
     from trellis2.pipelines import Trellis2TexturingPipeline
 
     def report(progress: float, message: str):
@@ -56,50 +56,29 @@ def texture_mesh_trellis(
     if isinstance(mesh, trimesh.Scene):
         mesh = mesh.dump(concatenate=True)
 
-    # Decimate if too dense — cumesh UV unwrap hangs on >200K faces
-    MAX_FACES = 200000
+    # Light decimation only — the official app does NONE.
+    # 10K was too aggressive and destroyed texture quality.
+    # 100K preserves enough detail for good voxelization + UV baking.
+    MAX_FACES = 100000
     if len(mesh.faces) > MAX_FACES:
         report(0.02, f"Decimating mesh from {len(mesh.faces)} to {MAX_FACES} faces...")
         mesh = mesh.simplify_quadric_decimation(face_count=MAX_FACES)
         report(0.04, f"Decimated to {len(mesh.faces)} faces.")
 
     report(0.05, "Preparing reference image...")
-    from PIL import Image
-    import numpy as np
 
+    # Ensure RGBA with background removed
     if reference_image.mode != "RGBA":
         reference_image = reference_image.convert("RGBA")
 
-    # Remove background if no alpha
+    import numpy as np
     alpha = np.array(reference_image)[:, :, 3]
-    if np.all(alpha == 255):
+    if np.all(alpha > 250):
         try:
             from rembg import remove
             reference_image = remove(reference_image)
         except Exception:
             pass
-
-    # Replicate TRELLIS.2 preprocessing: resize, crop to subject, composite on black
-    max_size = max(reference_image.size)
-    scale = min(1, 1024 / max_size)
-    if scale < 1:
-        reference_image = reference_image.resize(
-            (int(reference_image.width * scale), int(reference_image.height * scale)),
-            Image.Resampling.LANCZOS,
-        )
-    img_np = np.array(reference_image)
-    alpha = img_np[:, :, 3]
-    bbox_coords = np.argwhere(alpha > 0.8 * 255)
-    if len(bbox_coords) > 0:
-        y0, x0 = bbox_coords.min(axis=0)
-        y1, x1 = bbox_coords.max(axis=0)
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        size = int(max(x1 - x0, y1 - y0))
-        crop_box = (cx - size // 2, cy - size // 2, cx + size // 2, cy + size // 2)
-        reference_image = reference_image.crop(crop_box)
-    img_np = np.array(reference_image).astype(np.float32) / 255
-    img_np = img_np[:, :, :3] * img_np[:, :, 3:4]
-    reference_image = Image.fromarray((img_np * 255).astype(np.uint8))
 
     report(0.10, "Loading TRELLIS.2 texturing pipeline...")
     pipeline = Trellis2TexturingPipeline.from_pretrained(
@@ -108,79 +87,37 @@ def texture_mesh_trellis(
     )
     pipeline.cuda()
 
+    # Preprocess image using pipeline's method — but catch rembg failures
+    # since we patched the built-in rembg model to None
+    try:
+        reference_image = pipeline.preprocess_image(reference_image)
+    except (AttributeError, TypeError):
+        # rembg_model is None — image already has alpha from our rembg call above
+        pass
+
     report(0.25, f"Texturing mesh ({texture_size}px PBR)...")
 
-    # Step-by-step with progress reporting
-    import numpy as np
-    from PIL import Image
-
-    processed_mesh = pipeline.preprocess_mesh(mesh)
-
-    cond = pipeline.get_cond([reference_image], 1024)
-    shape_slat = pipeline.encode_shape_slat(processed_mesh, 1024)
-    tex_model = pipeline.models['tex_slat_flow_model_1024']
-
-    report(0.35, "Sampling texture latent...")
-    torch.manual_seed(seed)
-    tex_slat = pipeline.sample_tex_slat(
-        cond, tex_model,
-        shape_slat, {"steps": 20, "cfg_strength": 3.0},
-    )
-
-    report(0.70, "Decoding PBR voxels...")
-    pbr_voxel = pipeline.decode_tex_slat(tex_slat)
-    pbr_layout = pipeline.pbr_attr_layout
-
-    del pipeline, cond, shape_slat, tex_slat
-    import gc
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    # Use o_voxel.postprocess.to_glb — the official TRELLIS.2 fast path
-    # GPU-accelerated: cumesh UV unwrap + nvdiffrast rasterize + grid_sample
-    import o_voxel.postprocess
-    report(0.75, f"Baking {texture_size}px PBR textures (o_voxel GPU pipeline)...")
-
-    vertices_torch = torch.from_numpy(processed_mesh.vertices).float()
-    faces_torch = torch.from_numpy(processed_mesh.faces).int()
-
-    # o_voxel expects coords as [L, 3] (x,y,z) — strip batch/extra dims from SparseTensor
-    voxel_coords = pbr_voxel.coords
-    if voxel_coords.shape[1] > 3:
-        voxel_coords = voxel_coords[:, -3:]  # keep last 3 cols (x, y, z)
-
-    glb_data = o_voxel.postprocess.to_glb(
-        vertices=vertices_torch,
-        faces=faces_torch,
-        attr_volume=pbr_voxel.feats,
-        coords=voxel_coords,
-        attr_layout=pbr_layout,
-        grid_size=1024,
-        aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-        decimation_target=min(len(processed_mesh.faces), 200000),
+    textured_mesh = pipeline.run(
+        mesh,
+        reference_image,
+        seed=seed,
+        preprocess_image=False,  # already preprocessed above
+        tex_slat_sampler_params={
+            "steps": 12,
+            "cfg_strength": 1.0,  # DEFAULT — do NOT raise, causes artifacts
+        },
+        resolution=1024,
         texture_size=texture_size,
-        remesh=True,
-        remesh_band=1,
-        remesh_project=0,
-        verbose=True,
     )
 
-    del pbr_voxel
+    report(0.90, "Exporting textured GLB...")
+
+    del pipeline
     gc.collect()
     torch.cuda.empty_cache()
 
-    report(0.92, "Exporting textured GLB...")
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-
-    # to_glb returns a trimesh Scene or bytes — handle both
-    if isinstance(glb_data, bytes):
-        with open(output_path, "wb") as f:
-            f.write(glb_data)
-    elif hasattr(glb_data, 'export'):
-        glb_data.export(output_path, file_type="glb")
-    else:
-        with open(output_path, "wb") as f:
-            f.write(glb_data)
+    textured_mesh.export(output_path, file_type="glb")
 
     report(1.0, "Textured GLB saved.")
     return output_path
